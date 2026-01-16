@@ -1,16 +1,19 @@
 # Lasier
-A sync/async circuit breaker implementation
+A sync/async circuit breaker implementation.
 
 [![Build Status](https://github.com/luizalabs/lasier/actions/workflows/main.yaml/badge.svg)](https://github.com/luizalabs/lasier/actions)
 
-According to Nygard on your masterpiece book [Release It!](http://pragprog.com/titles/mnee/release-it):
+Lasier implements the circuit breaker pattern for Python services so you can
+fail fast and recover safely.
+
+According to Nygard in the book [Release It!](http://pragprog.com/titles/mnee/release-it):
 
 > [...] circuit breakers protect overeager gadget hounds from burning their houses down. The principle is the same: detect excess usage, fail first, and open the circuit. More abstractly, the circuit breaker exists to allow one subsystem (an electrical circuit) to fail (excessive current draw, possibly from a short circuit) without destroying the entire system (the house). Furthermore, once the danger has passed, the circuit breaker can be reset to restore full function to the system.
 
 ## Requirements
-* Python >= 3.7
+* Python >= 3.8
 
-## Instalation
+## Installation
 Using `pip`:
 
 ```
@@ -18,13 +21,58 @@ pip install lasier
 ```
 
 ## Usage
-To use lasier circuit breaker you'll need a `rule` and a `cache` (the circuit state storage) instance
+To use Lasier you need a `rule` and a `cache` (the circuit state storage).
+The sync and async APIs are symmetric, so you only switch the import path:
 
-### Rule
-A `Rule` is the mechanism that define where circuit will open or close.
+* `lasier.circuit_breaker.sync`: sync implementation
+* `lasier.circuit_breaker.asyncio`: async implementation
+
+### Quick start (sync context manager)
+```python
+from lasier.circuit_breaker.rules import MaxFailuresRule
+from lasier.circuit_breaker.sync import CircuitBreaker
+
+rule = MaxFailuresRule(max_failures=5, failure_cache_key='my_cb')
+cache = ...  # any cache implementation or adapter
+
+with CircuitBreaker(
+    rule=rule,
+    cache=cache,
+    failure_exception=ValueError,
+    catch_exceptions=(KeyError, TypeError),
+):
+    # protected code
+```
+
+### Quick start (async decorator)
+```python
+from lasier.circuit_breaker.rules import PercentageFailuresRule
+from lasier.circuit_breaker.asyncio import circuit_breaker
+
+rule = PercentageFailuresRule(
+    max_failures_percentage=60,
+    failure_cache_key='my_cb',
+    min_accepted_requests=100,
+    request_cache_key='my_cb_request',
+)
+cache = ...  # async cache implementation or adapter
+
+@circuit_breaker(
+    rule=rule,
+    cache=cache,
+    failure_exception=ValueError,
+    catch_exceptions=(KeyError, TypeError),
+)
+async def some_protected_func():
+    # protected code
+    ...
+```
+
+### Rules
+A `Rule` defines when the circuit opens or closes.
 
 #### MaxFailuresRule
-Rule to open circuit based on maximum number of failures
+Opens the circuit after a maximum number of failures.
 
 ```python
 from lasier.circuit_breaker.rules import MaxFailuresRule
@@ -42,7 +90,7 @@ rule = MaxFailuresRule(
 | failure\_cache\_key | Cache key where the number of errors is incremented |
 
 #### PercentageFailuresRule
-Rule to open circuit based on a percentage of failures
+Opens the circuit based on a percentage of failures.
 
 ```python
 from lasier.circuit_breaker.rules import PercentageFailuresRule
@@ -60,11 +108,11 @@ rule = PercentageFailuresRule(
 |----------|------------|
 | max\_failures\_percentage | Maximum percentage of errors |
 | failure\_cache\_key | Cache key where the number of errors is incremented |
-| min\_accepted\_requests | Minimum number of requests accepted to not open circuit breaker |
+| min\_accepted\_requests | Minimum accepted requests before opening |
 | request\_cache\_key | Cache key where the number of requests is incremented |
 
-### Circuit Breaker
-You can use the Lasier circuit breaker with a *context\_manager* f.ex:
+### Circuit breaker
+You can use the Lasier circuit breaker as a context manager:
 
 ```python
 from lasier.circuit_breaker.sync import CircuitBreaker
@@ -76,11 +124,11 @@ def some_protected_func():
         rule=rule,
         cache=cache,
         failure_exception=ValueError,
-        catch_exceptions=(KeyError, TypeError)
+        catch_exceptions=(KeyError, TypeError),
     ):
         # some process
 ```
-Or a _decorator_, f.ex:
+Or as a decorator:
 
 ```python
 from lasier.circuit_breaker.asyncio import circuit_breaker
@@ -91,31 +139,29 @@ from lasier.circuit_breaker.asyncio import circuit_breaker
     rule=rule,
     cache=cache,
     failure_exception=ValueError,
-    catch_exceptions=(KeyError, TypeError)
+    catch_exceptions=(KeyError, TypeError),
 )
 async def some_protected_func():
     # some process
 ```
 
-The **sync** and **async** implementations follow the same interface, so you only need to change the import path:
-
-* `lasier.circuit_breaker.sync`: for sync implementataion
-* `lasier.circuit_breaker.asyncio`: for async implementataion
-
 ##### Arguments
 | Argument | Definition |
 |----------|------------|
-| rule | Instance of class [rule](https://github.com/luizalabs/lasier#rule). |
+| rule | Instance of class [rule](https://github.com/luizalabs/lasier#rules). |
 | cache | Instance of the circuit breaker [state storage](https://github.com/luizalabs/lasier#circuit-state-storage). |
 | failure\_exception | Exception to be raised when it exceeds the maximum number of errors and when the circuit is open. |
-| failure\_timeout | This value is set on first error. It is used to validate the number of errors by time. (seconds, default 60) |
-| circuit\_timeout | Time that the circuit will be open. (seconds, default 60) |
-| catch\_exceptions | List of exceptions catched to increase the number of errors. |
+| failure\_timeout | Failure window in seconds (default 60). |
+| circuit\_timeout | Time the circuit stays open in seconds (default 60). |
+| catch\_exceptions | Exceptions to count as failures (default: `Exception`). |
 
-> **WARNING**: The args `failure_timeout` and `circuit_timeout` will be used on state storage commands so if you'll use libs that expects milliseconds instead of seconds on `timeout` arguments maybe you'll get yourself in trouble
+> **WARNING**: The `failure_timeout` and `circuit_timeout` values are passed to
+> the cache. If your cache expects milliseconds instead of seconds for timeouts,
+> adjust accordingly.
 
 ## Circuit state storage
-Lasier works with a storage to register the current state of the circuit, number of failures, etc. That storage respects the follow interface:
+Lasier uses a cache to store the circuit state and counters. The sync cache
+interface is shown below (the async version mirrors these methods):
 
 ```python
 from lasier.types import Timeout  # Timeout = Optional[Union[int, float]]
@@ -135,7 +181,7 @@ class Storage:
     def get(self, key: str) -> int:
         pass
 
-    def expire(key: str, timeout: Timeout = None) -> None:
+    def expire(self, key: str, timeout: Timeout = None) -> None:
         pass
 
     def delete(self, key: str) -> None:
@@ -145,12 +191,15 @@ class Storage:
         pass
 ```
 
-> For `async` circuit breaker, lasier works with that same interface however with async syntax, f.ex: `async def set(self, key=str, value=int, timeout=Optional[int])`
+> For async usage, implement the same methods with `async def`, for example:
+> `async def set(self, key: str, value: int, timeout: Optional[int]) -> None`
 
 So you can use any cache/storage that respects that interface.
 
-### Adapters
-If you'll use Lasier with [redis-py](https://github.com/andymccurdy/redis-py) as cache, you can use `lasier.adapters.caches.redis.RedisAdapter`
+## Adapters
+Lasier ships adapters for popular cache backends. If you use
+[redis-py](https://github.com/andymccurdy/redis-py), import
+`lasier.adapters.caches.RedisAdapter`:
 
 ```python
 from lasier.adapters.caches import RedisAdapter
@@ -159,7 +208,7 @@ from redis import Redis
 cache = RedisAdapter(Redis(host='localhost', port=6479, db=0))
 ```
 
-#### Implemented Adapters
+### Implemented adapters
 | Lib                | Adapter                                       |
 |--------------------| --------------------------------------------- |
 | redis-py           | `lasier.adapters.caches.RedisAdapter`         |
